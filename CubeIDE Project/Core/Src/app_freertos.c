@@ -30,6 +30,7 @@
 #include "control_task.h"
 #include "uros_task.h"
 #include "imu_task.h"
+#include "usb_task.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -139,6 +140,7 @@ void MX_FREERTOS_Init(void) {
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
+  usbTaskHandle = osThreadNew(StartUSBTask, NULL, &usbTask_attributes);
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */

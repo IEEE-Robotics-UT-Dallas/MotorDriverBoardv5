@@ -35,8 +35,6 @@ void microros_deallocate(void * pointer, void * state);
 void * microros_reallocate(void * pointer, size_t size, void * state);
 void * microros_zero_allocate(size_t number_of_elements, size_t size_of_element, void * state);
 
-extern UART_HandleTypeDef huart4;
-
 extern osMessageQueueId_t odomQueueHandle;
 extern osMessageQueueId_t twistQueueHandle;
 extern osMessageQueueId_t pidQueueHandle;
@@ -140,16 +138,19 @@ void telemetry_timer_callback(rcl_timer_t * timer, int64_t last_call_time)
 void StartuROSTask(void *argument) {
 	rmw_uros_set_custom_transport(
 		true,
-		(void *) &huart4,
+		NULL, /* USB CDC transport needs no args */
 		cubemx_transport_open,
 		cubemx_transport_close,
 		cubemx_transport_write,
 		cubemx_transport_read
 	);
 
-    //while (rmw_uros_ping_agent(100, 10) != RMW_RET_OK) {
-    //    osDelay(100);
-    //}
+    /* Over USB the board boots long before the host opens the port and starts
+     * the agent; rclc_support_init() fails (and the code below crashes on the
+     * half-initialised support struct) unless we wait for the agent first. */
+    while (rmw_uros_ping_agent(100, 10) != RMW_RET_OK) {
+        osDelay(100);
+    }
 
 	rcl_allocator_t freeRTOS_allocator = rcutils_get_zero_initialized_allocator();
 	freeRTOS_allocator.allocate = microros_allocate;

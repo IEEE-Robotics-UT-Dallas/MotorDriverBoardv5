@@ -1,0 +1,1 @@
+TinyUSB 0.18.0 (https://github.com/hathach/tinyusb, tag 0.18.0). Trimmed to device stack + CDC + stm32_fsdev.
