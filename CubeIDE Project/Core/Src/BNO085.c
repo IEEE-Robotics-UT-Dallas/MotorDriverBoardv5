@@ -3,175 +3,147 @@
  *
  * Driver for the Hillcrest/CEVA BNO085 IMU over SPI on STM32H5
  * using the CEVA sh2 sensor hub driver and FreeRTOS.
- *
- * Currently, DMA is not implemented interrupt is polled every 1ms
- *
- * Library written by Claude Sonnet 4.6
  */
 
-
-#include "bno085.h"
+#include "BNO085.h"
 #include "core_cm33.h"
+#include "FreeRTOS.h"
+#include "task.h"
 #include <string.h>
 
 static BNO085_t *s_dev = NULL;
 
-// ── Logging Macro ─────────────────────────────────────────────────────────────
-#define BNO_LOG(fmt, ...) ((void)0)
+#define INT_HEADER_WAIT_MS   1     /* no data pending -> give up quickly     */
+#define INT_PAYLOAD_WAIT_MS  10
+#define INT_WRITE_WAIT_MS    200
+#define INT_OPEN_WAIT_MS     500
 
-// ── DWT microsecond timer ─────────────────────────────────────────────────────
+// ── Microsecond clock (DWT), accumulated so it doesn't wrap every 17 s ───────
+static uint32_t s_dwt_last, s_dwt_rem, s_us;
+
 static void dwt_init(void) {
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-    DWT->CYCCNT = 0;
-    DWT->CTRL  |= DWT_CTRL_CYCCNTENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    s_dwt_last = DWT->CYCCNT;
 }
 
 static uint32_t dwt_get_us(void) {
-    return DWT->CYCCNT / 250; // 250 MHz
+    uint32_t cpu_mhz = SystemCoreClock / 1000000u;
+    uint32_t now = DWT->CYCCNT;
+    uint32_t cycles = (now - s_dwt_last) + s_dwt_rem;
+    s_dwt_last = now;
+    s_us += cycles / cpu_mhz;
+    s_dwt_rem = cycles % cpu_mhz;
+    return s_us;
 }
 
-// ── CS / RST ──────────────────────────────────────────────────────────────────
+// ── CS / RST / INT ────────────────────────────────────────────────────────────
 static inline void cs_low(void)   { HAL_GPIO_WritePin(BNO085_CS_PORT,  BNO085_CS_PIN,  GPIO_PIN_RESET); }
 static inline void cs_high(void)  { HAL_GPIO_WritePin(BNO085_CS_PORT,  BNO085_CS_PIN,  GPIO_PIN_SET);   }
 static inline void rst_low(void)  { HAL_GPIO_WritePin(BNO085_RST_PORT, BNO085_RST_PIN, GPIO_PIN_RESET); }
 static inline void rst_high(void) { HAL_GPIO_WritePin(BNO085_RST_PORT, BNO085_RST_PIN, GPIO_PIN_SET);   }
-
-// ── INT ───────────────────────────────────────────────────────────────────────
-void BNO085_INT_Callback(BNO085_t *dev) {
-    dev->intFired = true;
+static inline bool int_asserted(void) {
+    return HAL_GPIO_ReadPin(BNO085_INT_PORT, BNO085_INT_PIN) == GPIO_PIN_RESET;
 }
 
-static bool wait_for_int(void) {
+void BNO085_INT_Callback(BNO085_t *dev) {
+    if (dev == NULL || dev->task == NULL) return;
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR(dev->task, &woken);
+    portYIELD_FROM_ISR(woken);
+}
+
+/* INT is level-triggered (held low until serviced), so the pin is the
+ * truth; the EXTI notification just wakes us without polling. */
+static bool wait_for_int(uint32_t timeout_ms) {
     uint32_t start = HAL_GetTick();
-    while (!s_dev->intFired) {
-        // Also check the pin directly in case we missed the edge
-        if (HAL_GPIO_ReadPin(BNO085_INT_PORT, BNO085_INT_PIN) == GPIO_PIN_RESET) {
-            s_dev->intFired = false;
-            return true;
-        }
-        if ((HAL_GetTick() - start) > 500) {
-            BNO_LOG("wait_for_int TIMEOUT (pin=%d)",
-                    HAL_GPIO_ReadPin(BNO085_INT_PORT, BNO085_INT_PIN));
-            rst_low();
-            osDelay(10);
-            rst_high();
-            osDelay(50);
-            return false;
-        }
-        osDelay(1);
+    for (;;) {
+        if (int_asserted()) return true;
+        if ((HAL_GetTick() - start) >= timeout_ms) return false;
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
     }
-    s_dev->intFired = false;
-    return true;
 }
 
 // ── SPI ───────────────────────────────────────────────────────────────────────
 static bool spi_transfer(uint8_t *buf, size_t len) {
-    uint32_t start = HAL_GetTick();
-    while (s_dev->hspi->State != HAL_SPI_STATE_READY) {
-        if ((HAL_GetTick() - start) > 100) {
-            BNO_LOG("spi_transfer: SPI stuck, aborting");
-            HAL_SPI_Abort(s_dev->hspi);
-            return false;
-        }
-        osDelay(1);
-    }
-
-    cs_low();
-    HAL_StatusTypeDef r = HAL_SPI_TransmitReceive(s_dev->hspi, buf, buf, len, 100);
-    cs_high();
-
-    if (r != HAL_OK) {
-        BNO_LOG("SPI error: %d (state=%d)", r, s_dev->hspi->State);
+    if (s_dev->hspi->State != HAL_SPI_STATE_READY) {
         HAL_SPI_Abort(s_dev->hspi);
         return false;
     }
-    BNO_LOG("SPI rx[0..%d]: %02X %02X %02X %02X %02X %02X %02X %02X",
-            (int)len - 1,
-            buf[0], buf[1], buf[2], buf[3],
-            len > 4 ? buf[4] : 0,
-            len > 5 ? buf[5] : 0,
-            len > 6 ? buf[6] : 0,
-            len > 7 ? buf[7] : 0);
+    cs_low();
+    HAL_StatusTypeDef r = HAL_SPI_TransmitReceive(s_dev->hspi, buf, buf, len, 100);
+    cs_high();
+    if (r != HAL_OK) {
+        HAL_SPI_Abort(s_dev->hspi);
+        return false;
+    }
     return true;
 }
 
 // ── sh2 HAL ───────────────────────────────────────────────────────────────────
 static int spihal_open(sh2_Hal_t *self) {
-    BNO_LOG("spihal_open");
-    // Do NOT clear intFired here — the INT may have already fired
-    // during the reset delay and we don't want to miss it
-    if (!wait_for_int()) {
-        BNO_LOG("spihal_open: INT never fired");
-        return -1;
-    }
-    BNO_LOG("spihal_open OK");
-    return 0;
+    (void)self;
+    return wait_for_int(INT_OPEN_WAIT_MS) ? 0 : -1;
 }
 
-static void spihal_close(sh2_Hal_t *self) { }
+static void spihal_close(sh2_Hal_t *self) { (void)self; }
 
-static int spihal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len,
-                       uint32_t *t_us) {
-    BNO_LOG("spihal_read: waiting for INT (header)");
-    if (!wait_for_int()) return 0;
+static int spihal_read(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len, uint32_t *t_us) {
+    (void)self;
+    if (!wait_for_int(INT_HEADER_WAIT_MS)) return 0;   /* nothing pending */
 
     memset(pBuffer, 0, 4);
     if (!spi_transfer(pBuffer, 4)) return 0;
 
-    uint16_t packet_size = ((uint16_t)pBuffer[0] | ((uint16_t)pBuffer[1] << 8))
-                           & ~0x8000;
-    BNO_LOG("spihal_read: packet_size=%u", packet_size);
+    uint16_t packet_size = ((uint16_t)pBuffer[0] | ((uint16_t)pBuffer[1] << 8)) & ~0x8000;
+    if (packet_size == 0 || packet_size > len) return 0;
 
-    if (packet_size == 0 || packet_size > len) {
-        BNO_LOG("spihal_read: bad packet_size (buf len=%u)", len);
-        return 0;
-    }
-
-    BNO_LOG("spihal_read: waiting for INT (payload)");
-    if (!wait_for_int()) return 0;
+    /* The sensor re-asserts INT and resends the full packet (header included). */
+    if (!wait_for_int(INT_PAYLOAD_WAIT_MS)) return 0;
 
     memset(pBuffer, 0, packet_size);
     if (!spi_transfer(pBuffer, packet_size)) return 0;
-
-    BNO_LOG("spihal_read: done, channel=%u seq=%u", pBuffer[2], pBuffer[3]);
 
     if (t_us) *t_us = dwt_get_us();
     return (int)packet_size;
 }
 
 static int spihal_write(sh2_Hal_t *self, uint8_t *pBuffer, unsigned len) {
-    BNO_LOG("spihal_write: len=%u", len);
-    if (!wait_for_int()) return 0;
+    (void)self;
+    if (!wait_for_int(INT_WRITE_WAIT_MS)) return 0;
     if (!spi_transfer(pBuffer, len)) return 0;
-    BNO_LOG("spihal_write: done");
     return (int)len;
 }
 
 static uint32_t hal_get_time_us(sh2_Hal_t *self) {
+    (void)self;
     return dwt_get_us();
 }
 
 // ── sh2 callbacks ─────────────────────────────────────────────────────────────
 static void hal_callback(void *cookie, sh2_AsyncEvent_t *pEvent) {
-    BNO_LOG("hal_callback: eventId=%u", pEvent->eventId);
+    (void)cookie;
     if (pEvent->eventId == SH2_RESET && s_dev)
         s_dev->resetOccurred = true;
 }
 
 static void sensor_handler(void *cookie, sh2_SensorEvent_t *event) {
-    if (s_dev)
-        sh2_decodeSensorEvent(&s_dev->sensorValue, event);
+    (void)cookie;
+    sh2_SensorValue_t value;
+    if (s_dev && s_dev->on_event && sh2_decodeSensorEvent(&value, event) == SH2_OK)
+        s_dev->on_event(&value);
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
-bool BNO085_Init(BNO085_t *dev, SPI_HandleTypeDef *hspi) {
+bool BNO085_Init(BNO085_t *dev, SPI_HandleTypeDef *hspi, BNO085_EventCallback on_event) {
     memset(dev, 0, sizeof(*dev));
     dev->hspi = hspi;
+    dev->on_event = on_event;
+    dev->task = xTaskGetCurrentTaskHandle();
     s_dev = dev;
 
     dwt_init();
 
-    BNO_LOG("Init: resetting hardware");
     cs_high();
     rst_low();
     osDelay(10);
@@ -184,66 +156,35 @@ bool BNO085_Init(BNO085_t *dev, SPI_HandleTypeDef *hspi) {
     dev->hal.write     = spihal_write;
     dev->hal.getTimeUs = hal_get_time_us;
 
-    BNO_LOG("Init: calling sh2_open");
-    if (sh2_open(&dev->hal, hal_callback, NULL) != SH2_OK) {
-        BNO_LOG("Init: sh2_open FAILED");
-        return false;
-    }
-    BNO_LOG("Init: sh2_open OK");
+    if (sh2_open(&dev->hal, hal_callback, NULL) != SH2_OK) return false;
 
-    sh2_ProductIds_t prodIds;
-    memset(&prodIds, 0, sizeof(prodIds));
-    BNO_LOG("Init: calling sh2_getProdIds");
-    int status = SH2_ERR;
-    for (int attempt = 0; attempt < 5; attempt++) {
-        status = sh2_getProdIds(&prodIds);
-        BNO_LOG("Init: getProdIds attempt %d status=%d", attempt, status);
-        if (status == SH2_OK) break;
-        osDelay(100);
-    }
-    if (status != SH2_OK) {
-        BNO_LOG("Init: sh2_getProdIds FAILED after retries");
-        return false;
-    }
-
-    BNO_LOG("Init: part=%d ver=%d.%d.%d",
-            prodIds.entry[0].swPartNumber,
-            prodIds.entry[0].swVersionMajor,
-            prodIds.entry[0].swVersionMinor,
-            prodIds.entry[0].swVersionPatch);
-
+    /* Enable reports straight after this returns. This board has no
+     * PS0/WAKE line, so the host can only write while the sensor holds INT
+     * low: during its post-reset chatter, or once a periodic report runs. */
     sh2_setSensorCallback(sensor_handler, NULL);
-    BNO_LOG("Init: complete");
     return true;
 }
 
-static bool enable_report(sh2_SensorId_t id, uint32_t interval_us) {
-    sh2_SensorConfig_t cfg = {0};
+void BNO085_Close(BNO085_t *dev) {
+    (void)dev;
+    sh2_close();
+}
+
+bool BNO085_EnableReport(BNO085_t *dev, sh2_SensorId_t id, uint32_t interval_us) {
+    (void)dev;
+    sh2_SensorConfig_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
     cfg.reportInterval_us = interval_us;
     return sh2_setSensorConfig(id, &cfg) == SH2_OK;
 }
 
-bool BNO085_EnableRotationVector(BNO085_t *dev, uint32_t interval_ms) {
-    return enable_report(SH2_ROTATION_VECTOR, interval_ms * 1000);
-}
-
-bool BNO085_EnableAccelerometer(BNO085_t *dev, uint32_t interval_ms) {
-    return enable_report(SH2_ACCELEROMETER, interval_ms * 1000);
-}
-
-bool BNO085_EnableGyro(BNO085_t *dev, uint32_t interval_ms) {
-    return enable_report(SH2_GYROSCOPE_CALIBRATED, interval_ms * 1000);
-}
-
-bool BNO085_EnableGameRotationVector(BNO085_t *dev, uint32_t interval_ms) {
-    return enable_report(SH2_GAME_ROTATION_VECTOR, interval_ms * 1000);
-}
-
-bool BNO085_GetSensorEvent(BNO085_t *dev) {
-    dev->sensorValue.timestamp = 0;
-    sh2_service();
-    return dev->sensorValue.timestamp != 0 ||
-           dev->sensorValue.sensorId == SH2_GYRO_INTEGRATED_RV;
+void BNO085_Service(BNO085_t *dev) {
+    (void)dev;
+    /* Each sh2_service() call reads at most one packet. */
+    int n = 0;
+    do {
+        sh2_service();
+    } while (int_asserted() && ++n < 16);
 }
 
 bool BNO085_WasReset(BNO085_t *dev) {

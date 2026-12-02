@@ -22,9 +22,6 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "shared_resources.h"
-#include <geometry_msgs/msg/twist.h>
-#include <nav_msgs/msg/odometry.h>
 #include <string.h>
 
 #include "control_task.h"
@@ -50,16 +47,6 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
-extern SPI_HandleTypeDef hspi2;
-
-osMessageQueueId_t odomQueueHandle;
-osMessageQueueId_t twistQueueHandle;
-osMessageQueueId_t pidQueueHandle;
-osMessageQueueId_t telemetryQueueHandle;
-osMessageQueueId_t acc1QueueHandle;
-osMessageQueueId_t acc2QueueHandle;
-
-volatile float imuHeading = 0.0f;
 /* USER CODE END Variables */
 /* Definitions for controlTask */
 osThreadId_t controlTaskHandle;
@@ -80,7 +67,7 @@ osThreadId_t imuTaskHandle;
 const osThreadAttr_t imuTask_attributes = {
   .name = "imuTask",
   .priority = (osPriority_t) osPriorityHigh,
-  .stack_size = 256 * 4
+  .stack_size = 512 * 4
 };
 
 /* Private function prototypes -----------------------------------------------*/
@@ -122,12 +109,7 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE END RTOS_TIMERS */
 
   /* USER CODE BEGIN RTOS_QUEUES */
-  odomQueueHandle = osMessageQueueNew(1, sizeof(nav_msgs__msg__Odometry), NULL);
-  twistQueueHandle = osMessageQueueNew(1, sizeof(geometry_msgs__msg__Twist), NULL);
-  pidQueueHandle = osMessageQueueNew(1, sizeof(float) * 5, NULL);
-  telemetryQueueHandle = osMessageQueueNew(1, sizeof(float) * TELEMETRY_SIZE, NULL);
-  acc1QueueHandle = osMessageQueueNew(1, sizeof(float), NULL);
-  acc2QueueHandle = osMessageQueueNew(1, sizeof(float), NULL);
+  /* Tasks share data through robot_state.c, not queues. */
   /* USER CODE END RTOS_QUEUES */
   /* creation of controlTask */
   controlTaskHandle = osThreadNew(StartControlTask, NULL, &controlTask_attributes);

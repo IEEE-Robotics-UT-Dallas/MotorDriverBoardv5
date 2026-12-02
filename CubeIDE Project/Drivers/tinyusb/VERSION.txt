@@ -1,1 +1,8 @@
-TinyUSB 0.18.0 (https://github.com/hathach/tinyusb, tag 0.18.0). Trimmed to device stack + CDC + stm32_fsdev.
+TinyUSB 0.18.0 (https://github.com/hathach/tinyusb, tag 0.18.0).
+Trimmed to device stack + CDC + stm32_fsdev.
+
+Local patches:
+- src/device/usbd.c, usbd_edpt_clear_stall(): also release the endpoint
+  claim. Without this, a host CLEAR_FEATURE(ENDPOINT_HALT) arriving while a
+  transfer is armed leaves the endpoint claimed-but-idle forever and CDC
+  transmit stops (seen when the micro-ROS agent is killed under usbipd/WSL).

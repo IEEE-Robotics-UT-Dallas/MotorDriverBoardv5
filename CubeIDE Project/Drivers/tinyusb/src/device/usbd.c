@@ -1417,6 +1417,12 @@ void usbd_edpt_clear_stall(uint8_t rhport, uint8_t ep_addr) {
   dcd_edpt_clear_stall(rhport, ep_addr);
   _usbd_dev.ep_status[epnum][dir].stalled = 0;
   _usbd_dev.ep_status[epnum][dir].busy = 0;
+  // LOCAL PATCH (MotorDriverBoard): dcd_edpt_clear_stall() NAKs the endpoint,
+  // silently cancelling any armed transfer, so its claim must be released
+  // too. Otherwise the class driver can never claim the endpoint again and
+  // e.g. CDC transmit dies for good after a host sends CLEAR_FEATURE(HALT)
+  // mid-transfer (Windows does this when a pending IN request is cancelled).
+  _usbd_dev.ep_status[epnum][dir].claimed = 0;
 }
 
 bool usbd_edpt_stalled(uint8_t rhport, uint8_t ep_addr) {
